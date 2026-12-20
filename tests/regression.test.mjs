@@ -11,7 +11,7 @@ function fixture() {
     const context = { chatId: 'a', chat: [{ is_system: true }, { is_user: true, mes: 'query', extra: {} }] };
     const state = {
         context, prompts, config, calls: 0, extension_settings: { websearch: config },
-        storage: { getItem: k => cache.get(k), setItem: (k,v) => cache.set(k,v) },
+        storage: { getItem: k => cache.get(k), setItem: (k,v) => cache.set(k,v), clear: () => cache.clear() },
         getStringHash: String, onlyUnique: (v,i,a) => a.indexOf(v) === i,
         WEBSEARCH_SOURCES: { TAVILY: 'tavily', SERPER: 'serper' },
         getContext: () => context, isSearchAvailable: () => true, isBreakCondition: () => false,
@@ -98,6 +98,39 @@ test('stop clears search prompt and suppresses a pending attachment', async () =
     await f.run();
     assert.deepEqual(f.context.chat[1].extra, {});
     assert.equal(f.prompts.at(-1), '');
+});
+
+test('editing the latest question during availability check aborts downstream injection', async () => {
+    const f = fixture();
+    const gate = Promise.withResolvers();
+    f.isSearchAvailable = () => gate.promise;
+    const aborts = [];
+    const run = f.onWebSearchPrompt([{ ...f.context.chat[1] }], 2048, immediate => aborts.push(immediate), 'normal');
+    f.context.chat[1].mes = 'new question';
+    gate.resolve(true);
+    await run;
+    assert.equal(f.calls, 0);
+    assert.deepEqual(f.context.chat[1].extra, {});
+    assert.equal(f.prompts.at(-1), '');
+    assert.deepEqual(aborts, [true]);
+});
+
+test('clearing cache invalidates running queries and late completions cannot replace a fresh entry', async () => {
+    const f = fixture();
+    const pending = Promise.withResolvers();
+    const original = f.doTavilyQuery;
+    f.doTavilyQuery = () => pending.promise;
+    const first = f.performSearchRequest('same');
+    await new Promise(resolve => setImmediate(resolve));
+    await f.clearSearchCache();
+    f.doTavilyQuery = original;
+    const second = f.performSearchRequest('same');
+    await new Promise(resolve => setImmediate(resolve));
+    pending.resolve({ textBits: ['stale'], links: [], images: [] });
+    await first;
+    assert.equal((await second).text, 'abc😀def\n');
+    assert.equal((await f.performSearchRequest('same')).text, 'abc😀def\n');
+    assert.equal(f.calls, 1);
 });
 
 test('cache outage and bypass', async () => {

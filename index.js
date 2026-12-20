@@ -226,6 +226,19 @@ function canUseFunctionTool() {
 }
 
 const pendingSearches = new Map();
+let cacheRevision = 0;
+let clearingCache;
+async function clearSearchCache() {
+    cacheRevision++;
+    pendingSearches.clear();
+    const clearing = storage.clear();
+    clearingCache = clearing;
+    try {
+        await clearing;
+    } finally {
+        if (clearingCache === clearing) clearingCache = undefined;
+    }
+}
 let promptGeneration = 0;
 const invalidatePrompt = () => {
     promptGeneration++;
@@ -236,7 +249,7 @@ const { eventSource, eventTypes } = getContext();
 eventSource.on(eventTypes.CHAT_CHANGED, invalidatePrompt);
 eventSource.on(eventTypes.GENERATION_STOPPED, invalidatePrompt);
 
-async function onWebSearchPrompt(chat, _maxContext, abort, type) {
+async function onWebSearchPrompt(chat, _maxContext, abort, type, attach = undefined) {
     invalidatePrompt();
     const generation = promptGeneration;
     if (type === 'quiet') {
@@ -260,12 +273,18 @@ async function onWebSearchPrompt(chat, _maxContext, abort, type) {
     }
 
     const startTime = Date.now();
-    const { chatId, chat: originalChat } = getContext();
+    const { chatId, chat: originalChat, groupId, captureChatSession } = getContext();
+    // On an integrated single chat, a direct global call has no attachment
+    // grant. Never fall back to editing the live row behind the host's back.
+    const canAttach = attach || groupId || !captureChatSession;
     const lastMessage = originalChat.at(-1);
+    const lastText = lastMessage?.mes;
+    const lastSwipe = lastMessage?.swipe_id;
     const ownsTurn = () => {
         const current = getContext();
         return generation === promptGeneration && current.chatId === chatId &&
-            current.chat === originalChat && current.chat.at(-1) === lastMessage;
+            current.chat === originalChat && current.chat.at(-1) === lastMessage &&
+            lastMessage?.mes === lastText && lastMessage?.swipe_id === lastSwipe;
     };
     const isCurrentChat = () => extension_settings.websearch.enabled && ownsTurn();
 
@@ -315,7 +334,9 @@ async function onWebSearchPrompt(chat, _maxContext, abort, type) {
         const messageId = candidates.length === 1 ? originalChat.indexOf(candidates[0]) : NaN;
         const original = originalChat[messageId];
         const originalText = original?.mes;
-        const isCurrent = () => isCurrentChat() && originalChat[messageId] === original && original?.mes === originalText;
+        const promptText = triggerMessage.mes;
+        const isCurrent = () => isCurrentChat() && originalChat[messageId] === original && original?.mes === originalText
+            && triggerMessage.mes === promptText;
         const { text, links, images } = await performSearchRequest(searchQuery, { useCache: true });
         if (!isCurrent()) return;
 
@@ -325,11 +346,40 @@ async function onWebSearchPrompt(chat, _maxContext, abort, type) {
         }
 
         const hasVisitTargets = (Array.isArray(links) && links.length > 0) || (Array.isArray(images) && images.length > 0);
-        if (extension_settings.websearch.visit_enabled && Number.isInteger(messageId) && hasVisitTargets) {
-            const visitResult = await visitLinksAndAttachToMessage(searchQuery, links, images, messageId, isCurrent);
-            if (!isCurrent()) return;
+        if (attach && extension_settings.websearch.visit_enabled && hasVisitTargets && !Number.isInteger(messageId)) {
+            abort(true);
+            return;
+        }
+        if (canAttach && extension_settings.websearch.visit_enabled && Number.isInteger(messageId) && hasVisitTargets) {
+            // New hosts grant one commit to the actual prompt row. Stage both
+            // uploads privately; a late result must not partially edit the chat.
+            const staged = attach ? { extra: structuredClone(original.extra ?? {}) } : undefined;
+            if (attach && (original !== originalChat.findLast(row => row.is_user && !row.is_system) || extractSearchQuery(originalText) !== searchQuery)) {
+                abort(true);
+                return;
+            }
+            const visitResult = await visitLinksAndAttachToMessage(searchQuery, links, images, messageId, isCurrent, staged);
+            if (!isCurrent()) {
+                if (attach) abort(true);
+                return;
+            }
 
-            if (visitResult && visitResult.file) {
+            if (attach) {
+                const paths = original.extra?.media?.length ? [] : staged.extra.media?.map(item => item.url) ?? [];
+                if (paths.length || visitResult?.file) {
+                    try {
+                        const extra = await attach(triggerMessage, original, searchQuery, paths, visitResult);
+                        if (!isCurrent()) return abort(true);
+                        triggerMessage.extra = extra;
+                        if (visitResult) triggerMessage.mes = visitResult.fileContent + '\n\n' + promptText;
+                        const element = $(`.mes[mesid="${messageId}"]`);
+                        if (element.length) appendMediaToMessage(original, element);
+                    } catch {
+                        abort(true);
+                        return;
+                    }
+                }
+            } else if (visitResult && visitResult.file) {
                 if (!triggerMessage.extra) {
                     triggerMessage.extra = {};
                 }
@@ -347,7 +397,7 @@ async function onWebSearchPrompt(chat, _maxContext, abort, type) {
             }
         }
 
-        if (!isCurrent()) return;
+        if (!isCurrentChat() || originalChat[messageId] !== original || original?.mes !== originalText) return;
         // Insert the result into the prompt
         let template = extension_settings.websearch.insertionTemplate;
 
@@ -565,17 +615,19 @@ async function visitLinks(query, links) {
  * @param {string[]} images Image links to visit
  * @param {number} messageId Message ID that triggered the search
  * @param {() => boolean} isCurrent Whether the original message is still active
+ * @param {object} [staged] Private draft for hosts with a guarded commit
  * @returns {Promise<{fileContent: string, file: object}>} File content and file object
  */
-async function visitLinksAndAttachToMessage(query, links, images, messageId, isCurrent) {
+async function visitLinksAndAttachToMessage(query, links, images, messageId, isCurrent, staged = undefined) {
     if (isNaN(messageId)) {
         console.debug('WebSearch: invalid message ID');
         return;
     }
 
     const context = getContext();
-    const message = context.chat[messageId];
+    const message = staged ?? context.chat[messageId];
     const updateMessageMedia = () => {
+        if (staged) return;
         const messageElement = $(`.mes[mesid="${messageId}"]`);
 
         if (messageElement.length === 0) {
@@ -1328,10 +1380,12 @@ async function performSearchRequest(query, options = { useCache: true }) {
         : null;
     const scope = getStringHash(JSON.stringify([source, budget, include_images, extras_engine, backend]));
     const cacheKey = 'query_v2_' + scope + '_' + query;
+    const revision = cacheRevision;
     if (useCache) {
         try {
+            if (clearingCache) await clearingCache;
             const cached = await storage.getItem(cacheKey);
-            if (cached && Number.isFinite(cached.timestamp) && cached.timestamp + cacheLifetime * 1000 > Date.now()
+            if (revision === cacheRevision && cached && Number.isFinite(cached.timestamp) && cached.timestamp + cacheLifetime * 1000 > Date.now()
                 && typeof cached.text === 'string' && Array.isArray(cached.links) && Array.isArray(cached.images)) {
                 return { text: cached.text, links: cached.links, images: cached.images };
             }
@@ -1340,17 +1394,19 @@ async function performSearchRequest(query, options = { useCache: true }) {
         }
     }
 
-    if (!useCache) return fetchSearchResult(query, source, budget, null);
+    if (!useCache || revision !== cacheRevision) return fetchSearchResult(query, source, budget, null);
     let pending = pendingSearches.get(cacheKey);
     if (!pending) {
-        pending = fetchSearchResult(query, source, budget, cacheKey).finally(() => pendingSearches.delete(cacheKey));
+        pending = fetchSearchResult(query, source, budget, cacheKey, revision).finally(() => {
+            if (pendingSearches.get(cacheKey) === pending) pendingSearches.delete(cacheKey);
+        });
         pendingSearches.set(cacheKey, pending);
     }
     const result = await pending;
     return { text: result.text, links: [...result.links], images: [...result.images] };
 }
 
-async function fetchSearchResult(query, source, budget, cacheKey) {
+async function fetchSearchResult(query, source, budget, cacheKey, revision) {
     /**
      * @returns {Promise<{textBits: string[], links: string[], images: string[]}>}
      */
@@ -1422,7 +1478,7 @@ async function fetchSearchResult(query, source, budget, cacheKey) {
     console.log(`WebSearch: extracted text (length = ${text.length}, budget = ${budget})`, text);
 
     // Save the result to cache
-    if (cacheKey) {
+    if (cacheKey && revision === cacheRevision) {
         try {
             await storage.setItem(cacheKey, { text, links, images, timestamp: Date.now() });
         } catch (error) {
@@ -1433,6 +1489,7 @@ async function fetchSearchResult(query, source, budget, cacheKey) {
     return { text, links, images };
 }
 
+export { onWebSearchPrompt };
 window['WebSearch_Intercept'] = onWebSearchPrompt;
 
 /**
@@ -1847,7 +1904,7 @@ jQuery(async () => {
     await renderRegexRules();
 
     registerDebugFunction('clearWebSearchCache', 'Clear the WebSearch cache', 'Removes all search results stored in the local cache.', async () => {
-        await storage.clear();
+        await clearSearchCache();
         console.log('WebSearch: cache cleared');
         toastr.success('WebSearch: cache cleared');
     });
